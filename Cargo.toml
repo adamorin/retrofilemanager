@@ -1,0 +1,21 @@
+[package]
+name = "winfile-rs"
+version = "0.1.0"
+edition = "2024"
+description = "A Windows 3.11 File Manager style replacement for Explorer, with a split view"
+
+[[bin]]
+name = "winfile"
+path = "src/main.rs"
+
+[dependencies]
+chrono = "0.4.45"
+eframe = "0.37.0"
+open = { version = "5.4.5", features = ["shellexecute-on-windows"] }
+trash = "5.4.0"
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Registry", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true
