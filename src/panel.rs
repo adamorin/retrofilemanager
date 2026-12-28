@@ -5,13 +5,14 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui::{
-    self, Align, Align2, CentralPanel, Color32, FontId, Frame, Id, Key, Margin, Modifiers, Rect,
+    self, Align, Align2, CentralPanel, Frame, Id, Key, Margin, Modifiers, Rect,
     ScrollArea, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
 };
 
 use crate::compare::{CmpMap, CmpState};
 use crate::fsutil::{self, DriveInfo, Entry, path_key, same_path};
-use crate::theme::{self, BLACK, DARK, GRAY, NAVY, ROW_H, WHITE};
+use crate::pins::Pins;
+use crate::theme::{self, pal};
 
 /// What is carried while dragging files with the mouse.
 #[derive(Clone, Debug)]
@@ -51,6 +52,11 @@ pub enum Cmd {
     ClipCut(Vec<PathBuf>),
     Paste(PathBuf),
     ClosePane(usize),
+    Pin(PathBuf),
+    Unpin(PathBuf),
+    /// Move a pin one place up (true) or down (false).
+    ShiftPin(PathBuf, bool),
+    TogglePins,
     Message(String),
 }
 
@@ -75,6 +81,7 @@ pub struct FrameIn<'a> {
     pub cmp: Option<&'a CmpMap>,
     pub can_close: bool,
     pub clipboard: bool,
+    pub pins: &'a Pins,
 }
 
 #[derive(Default)]
@@ -82,6 +89,8 @@ pub struct FrameOut {
     pub cmds: Vec<Cmd>,
     /// The folder a dragged payload is currently hovering over (for the drag cursor/label).
     pub hover_dest: Option<PathBuf>,
+    /// A folder is being dragged over the "Pinned" header: dropping it there pins it.
+    pub hover_pin: bool,
 }
 
 // ------------------------------------------------------------------ tree
@@ -222,21 +231,22 @@ struct TreeCtx<'a> {
     acts: Vec<TreeAct>,
     out: &'a mut FrameOut,
     clipboard: bool,
+    pins: &'a Pins,
 }
 
 const INDENT: f32 = 16.0;
 
 fn tree_rows(ui: &mut Ui, node: &mut TreeNode, depth: usize, lines: &mut Vec<bool>, last: bool, tc: &mut TreeCtx) {
-    let font = FontId::proportional(13.0);
+    let modern = pal().skin == theme::Skin::Modern;
     let is_current = path_key(&node.path) == tc.current_key;
-    let text_color = if is_current && tc.highlight_active { WHITE } else { BLACK };
-    let galley = ui.painter().layout_no_wrap(node.name.clone(), font, text_color);
+    let text_color = if is_current && tc.highlight_active { pal().sel_text } else { pal().text };
+    let galley = ui.painter().layout_no_wrap(node.name.clone(), theme::font(), text_color);
     let base_x = 4.0;
     let cx = |d: usize| base_x + d as f32 * INDENT + 6.0;
     let icon_x = base_x + depth as f32 * INDENT + 13.0;
     let text_x = icon_x + 20.0;
     let width = (text_x + galley.size().x + 8.0).max(ui.available_width());
-    let (rect, resp) = ui.allocate_exact_size(vec2(width, ROW_H), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, pal().row_h), Sense::click());
     tc.visible.push(node.path.clone());
     if is_current && tc.scroll_to_current {
         ui.scroll_to_rect(rect, Some(Align::Center));
@@ -258,7 +268,11 @@ fn tree_rows(ui: &mut Ui, node: &mut TreeNode, depth: usize, lines: &mut Vec<boo
         let p = ui.painter();
         let o = rect.min;
         let cy = rect.center().y;
-        let line = Stroke::new(1.0, DARK);
+        // The Modern skin has no branch lines.
+        let line = if modern { Stroke::NONE } else { Stroke::new(1.0, pal().line) };
+        if modern {
+            theme::row_background(p, rect, is_current, tc.highlight_active, resp.hovered());
+        }
         for (j, &anc_last) in lines.iter().enumerate() {
             if !anc_last {
                 let x = o.x + cx(j);
@@ -277,16 +291,17 @@ fn tree_rows(ui: &mut Ui, node: &mut TreeNode, depth: usize, lines: &mut Vec<boo
             }
             theme::expander(p, pos2(o.x + cx(depth), cy), node.expanded);
         }
-        let icon = Rect::from_min_size(pos2(o.x + icon_x, rect.top() + 1.0), vec2(16.0, 16.0));
+        let icon = Rect::from_min_size(pos2(o.x + icon_x, cy - 8.0), vec2(16.0, 16.0));
         theme::folder_icon(p, icon, is_current);
-        let trect = Rect::from_min_size(pos2(o.x + text_x - 2.0, rect.top() + 1.0), galley.size() + vec2(4.0, 2.0));
-        if is_current {
-            p.rect_filled(trect, 0.0, if tc.highlight_active { NAVY } else { GRAY });
+        let text_y = cy - galley.size().y / 2.0;
+        let trect = Rect::from_min_size(pos2(o.x + text_x - 2.0, text_y - 1.0), galley.size() + vec2(4.0, 2.0));
+        if is_current && !modern {
+            p.rect_filled(trect, 0.0, if tc.highlight_active { pal().sel_bg } else { pal().face });
         }
         if drop_hover {
-            p.rect_stroke(trect.expand(1.0), 0.0, Stroke::new(2.0, BLACK), StrokeKind::Inside);
+            theme::drop_outline(p, trect.expand(1.0));
         }
-        p.galley(pos2(o.x + text_x, rect.top() + 2.0), galley, text_color);
+        p.galley(pos2(o.x + text_x, text_y), galley, text_color);
     }
 
     let on_expander = resp
@@ -308,9 +323,10 @@ fn tree_rows(ui: &mut Ui, node: &mut TreeNode, depth: usize, lines: &mut Vec<boo
     let path = node.path.clone();
     let is_root = depth == 0;
     let clip = tc.clipboard;
+    let pins = tc.pins;
     let out = &mut *tc.out;
     resp.context_menu(|ui| {
-        folder_menu(ui, &path, is_root, clip, out);
+        folder_menu(ui, &path, is_root, clip, pins, out);
     });
 
     if node.expanded {
@@ -330,13 +346,25 @@ fn tree_rows(ui: &mut Ui, node: &mut TreeNode, depth: usize, lines: &mut Vec<boo
     }
 }
 
-fn folder_menu(ui: &mut Ui, path: &Path, is_root: bool, clipboard: bool, out: &mut FrameOut) {
+/// "Pin" or "Unpin", whichever applies to `path`.
+fn pin_item(ui: &mut Ui, path: &Path, pins: &Pins, out: &mut FrameOut) {
+    if pins.contains(path) {
+        if ui.button("Unpin from Top of Tree").clicked() {
+            out.cmds.push(Cmd::Unpin(path.to_path_buf()));
+        }
+    } else if ui.button("Pin to Top of Tree").clicked() {
+        out.cmds.push(Cmd::Pin(path.to_path_buf()));
+    }
+}
+
+fn folder_menu(ui: &mut Ui, path: &Path, is_root: bool, clipboard: bool, pins: &Pins, out: &mut FrameOut) {
     if ui.button("Open in Other Pane").clicked() {
         out.cmds.push(Cmd::OpenInOther(path.to_path_buf()));
     }
     if ui.button("Open with Shell").clicked() {
         out.cmds.push(Cmd::Open(path.to_path_buf()));
     }
+    pin_item(ui, path, pins, out);
     ui.separator();
     if !is_root {
         if ui.button("Copy to Other Pane").clicked() {
@@ -849,7 +877,7 @@ impl DirPanel {
     }
 
     fn page_rows(&self) -> usize {
-        ((self.list_scroll.1 / ROW_H) as usize).saturating_sub(1).max(1)
+        ((self.list_scroll.1 / pal().row_h) as usize).saturating_sub(1).max(1)
     }
 
     fn list_keys(&mut self, ctx: &egui::Context, out: &mut FrameOut) {
@@ -946,30 +974,17 @@ impl DirPanel {
     // ---- drawing
 
     pub fn ui(&mut self, ui: &mut Ui, fin: &FrameIn, out: &mut FrameOut) {
-        let frame = Frame::new()
-            .fill(GRAY)
-            .stroke(Stroke::new(1.0, BLACK))
-            .inner_margin(Margin::same(3));
-        frame.show(ui, |ui| {
+        theme::pane_frame().show(ui, |ui| {
             ui.set_min_size(ui.available_size());
             ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-            let cur = self.current.to_string_lossy();
-            let title = format!("{}\\*.*", cur.trim_end_matches('\\').to_uppercase());
+            let title = theme::folder_title(&self.current.to_string_lossy());
             let cap = theme::caption(ui, &title, fin.active);
-            if fin.can_close {
-                let r = Rect::from_min_size(pos2(cap.max.x - 20.0, cap.min.y + 2.0), vec2(18.0, 15.0));
-                let resp = ui.interact(r, Id::unique(("close-pane", self.index)), Sense::click());
-                let p = ui.painter();
-                p.rect_filled(r, 0.0, GRAY);
-                p.rect_stroke(r, 0.0, Stroke::new(1.0, BLACK), StrokeKind::Inside);
-                theme::bevel(p, r.shrink(1.0), !resp.is_pointer_button_down_on());
-                let c = r.center();
-                let s = Stroke::new(1.5, BLACK);
-                p.line_segment([c + vec2(-3.0, -3.0), c + vec2(3.0, 3.0)], s);
-                p.line_segment([c + vec2(-3.0, 3.0), c + vec2(3.0, -3.0)], s);
-                if resp.on_hover_text("Close this pane").clicked() {
-                    out.cmds.push(Cmd::ClosePane(self.index));
-                }
+            if fin.can_close
+                && theme::close_box(ui, cap, Id::unique(("close-pane", self.index)))
+                    .on_hover_text("Close this pane")
+                    .clicked()
+            {
+                out.cmds.push(Cmd::ClosePane(self.index));
             }
             ui.add_space(3.0);
             self.drive_bar(ui, fin, out);
@@ -1020,16 +1035,15 @@ impl DirPanel {
                 }
                 let p = ui.painter();
                 if selected || hover {
-                    p.rect_stroke(rect, 0.0, Stroke::new(1.0, BLACK), StrokeKind::Inside);
-                    theme::bevel(p, rect.shrink(1.0), false);
+                    theme::drive_highlight(p, rect);
                 }
                 theme::drive_icon(p, Rect::from_min_size(rect.min + vec2(1.0, 3.0), vec2(22.0, 14.0)), d.kind);
                 p.text(
                     pos2(rect.min.x + 29.0, rect.center().y),
                     Align2::CENTER_CENTER,
                     d.letter.to_ascii_lowercase(),
-                    FontId::proportional(13.0),
-                    BLACK,
+                    theme::font(),
+                    pal().text,
                 );
                 let tip = if d.label.is_empty() { format!("{}:", d.letter) } else { format!("{}: [{}]", d.letter, d.label) };
                 if resp.on_hover_text(tip).clicked() {
@@ -1085,12 +1099,12 @@ impl DirPanel {
     }
 
     fn tree_ui(&mut self, ui: &mut Ui, fin: &FrameIn, out: &mut FrameOut) {
-        let frame = Frame::new().fill(WHITE).stroke(Stroke::new(1.0, BLACK)).inner_margin(Margin::same(1));
-        frame.show(ui, |ui| {
+        theme::content_frame().show(ui, |ui| {
             ui.set_min_size(ui.available_size());
             if ui.rect_contains_pointer(ui.max_rect()) && ui.input(|i| i.pointer.any_pressed()) {
                 self.tree_focused = true;
             }
+            self.pins_ui(ui, fin, out);
             let mut tc = TreeCtx {
                 current_key: path_key(&self.current),
                 show_hidden: self.show_hidden,
@@ -1100,6 +1114,7 @@ impl DirPanel {
                 acts: Vec::new(),
                 out,
                 clipboard: fin.clipboard,
+                pins: fin.pins,
             };
             ScrollArea::both()
                 .id_salt(("tree-scroll", self.index))
@@ -1124,15 +1139,169 @@ impl DirPanel {
         });
     }
 
+    /// The "Pinned" section above the tree. It does not scroll with the tree, so
+    /// pins stay in reach however deep the current folder is.
+    fn pins_ui(&mut self, ui: &mut Ui, fin: &FrameIn, out: &mut FrameOut) {
+        ui.spacing_mut().item_spacing = Vec2::ZERO;
+        let c = pal();
+        let row = c.row_h;
+        let mut goto: Option<PathBuf> = None;
+
+        // Header: click to fold, drop folders to pin them.
+        let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), row), Sense::click());
+        let mut target = resp.clone();
+        let p = ui.painter();
+        theme::row_background(p, rect, false, false, resp.hovered());
+        let cy = rect.center().y;
+        theme::expander(p, pos2(rect.min.x + 10.0, cy), fin.pins.open);
+        theme::pin_icon(p, Rect::from_center_size(pos2(rect.min.x + 25.0, cy), vec2(12.0, 12.0)), c.pin);
+        p.text(pos2(rect.min.x + 37.0, cy), Align2::LEFT_CENTER, "Pinned", theme::font(), c.text);
+        if resp.clicked() {
+            out.cmds.push(Cmd::TogglePins);
+        }
+
+        if fin.pins.open && fin.pins.list().is_empty() {
+            let (hint, resp) = ui.allocate_exact_size(vec2(ui.available_width(), row), Sense::hover());
+            ui.painter().with_clip_rect(hint.intersect(ui.clip_rect())).text(
+                pos2(hint.min.x + 37.0, hint.center().y),
+                Align2::LEFT_CENTER,
+                "Drag a folder here to pin it",
+                theme::font(),
+                c.text_dim,
+            );
+            target = target.union(resp);
+        }
+        if let Some(pl) = target.dnd_hover_payload::<DragPayload>() {
+            let folders: Vec<PathBuf> = pl.sources.iter().filter(|s| s.is_dir()).cloned().collect();
+            if !folders.is_empty() {
+                out.hover_pin = true;
+                theme::drop_outline(ui.painter(), target.rect);
+                if target.dnd_release_payload::<DragPayload>().is_some() {
+                    out.cmds.extend(folders.into_iter().map(Cmd::Pin));
+                }
+            }
+        }
+
+        if fin.pins.open && !fin.pins.list().is_empty() {
+            // Never let the pins crowd out the tree.
+            let max = (ui.available_height() * 0.45).max(row);
+            ScrollArea::vertical()
+                .id_salt(("pins-scroll", self.index))
+                .auto_shrink([false, true])
+                .max_height(max)
+                .show(ui, |ui| {
+                    let labels = fin.pins.labels();
+                    let n = labels.len();
+                    for (i, (path, label)) in fin.pins.list().iter().zip(&labels).enumerate() {
+                        self.pin_row(ui, path, label, (i > 0, i + 1 < n), out, &mut goto);
+                    }
+                });
+        }
+        ui.add_space(2.0);
+        let (sep, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
+        ui.painter().rect_filled(sep, 0.0, c.line);
+        ui.add_space(2.0);
+
+        if let Some(p) = goto {
+            // Checked only on click: probing a sleeping network drive every frame would stall the UI.
+            if p.is_dir() {
+                self.navigate(p);
+                // Hand the keyboard to the list, so that Del never targets the pinned folder itself.
+                self.tree_focused = self.view == ViewMode::TreeOnly;
+            } else {
+                out.cmds.push(Cmd::Message(format!(
+                    "Cannot open the pinned folder {}.\n\nIt may have been moved or deleted, or its drive is not connected. To remove the pin, right-click it and choose Unpin.",
+                    p.display()
+                )));
+            }
+        }
+    }
+
+    fn pin_row(
+        &self,
+        ui: &mut Ui,
+        path: &Path,
+        label: &str,
+        (can_up, can_down): (bool, bool),
+        out: &mut FrameOut,
+        goto: &mut Option<PathBuf>,
+    ) {
+        let c = pal();
+        let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), c.row_h), Sense::click());
+        let cy = rect.center().y;
+        let tack = Rect::from_center_size(pos2(rect.max.x - 12.0, cy), vec2(18.0, c.row_h - 2.0));
+        let tack_resp = ui.interact(tack, resp.id.with("unpin"), Sense::click());
+
+        // Dropping on a pin copies or moves into that folder, like dropping on the tree.
+        let mut drop_hover = false;
+        if let Some(pl) = resp.dnd_hover_payload::<DragPayload>()
+            && pl.can_drop_on(path)
+        {
+            drop_hover = true;
+            out.hover_dest = Some(path.to_path_buf());
+            if let Some(pl) = resp.dnd_release_payload::<DragPayload>() {
+                out.cmds.push(Cmd::Drop { sources: pl.sources.clone(), dest: path.to_path_buf() });
+            }
+        }
+
+        let p = ui.painter();
+        theme::row_background(p, rect, false, false, resp.hovered() || tack_resp.hovered());
+        let icon = Rect::from_min_size(pos2(rect.min.x + 17.0, cy - 8.0), vec2(16.0, 16.0));
+        theme::folder_icon(p, icon, same_path(path, &self.current));
+        let text_area = Rect::from_min_max(rect.min, pos2(tack.min.x - 2.0, rect.max.y));
+        p.with_clip_rect(text_area.intersect(ui.clip_rect())).text(
+            pos2(rect.min.x + 37.0, cy),
+            Align2::LEFT_CENTER,
+            label,
+            theme::font(),
+            c.text,
+        );
+        let tack_color = if tack_resp.hovered() { c.pin } else { c.text_dim };
+        theme::pin_icon(p, Rect::from_center_size(tack.center(), vec2(12.0, 12.0)), tack_color);
+        if drop_hover {
+            theme::drop_outline(p, rect);
+        }
+
+        if tack_resp.on_hover_text("Unpin").clicked() {
+            out.cmds.push(Cmd::Unpin(path.to_path_buf()));
+        }
+        let resp = resp.on_hover_text(path.to_string_lossy());
+        if resp.clicked() {
+            *goto = Some(path.to_path_buf());
+        }
+        resp.context_menu(|ui| {
+            if ui.button("Open in Other Pane").clicked() {
+                out.cmds.push(Cmd::OpenInOther(path.to_path_buf()));
+            }
+            ui.separator();
+            if ui.button("Unpin").clicked() {
+                out.cmds.push(Cmd::Unpin(path.to_path_buf()));
+            }
+            if ui.add_enabled(can_up, egui::Button::new("Move Up")).clicked() {
+                out.cmds.push(Cmd::ShiftPin(path.to_path_buf(), true));
+            }
+            if ui.add_enabled(can_down, egui::Button::new("Move Down")).clicked() {
+                out.cmds.push(Cmd::ShiftPin(path.to_path_buf(), false));
+            }
+            ui.separator();
+            if ui.button("Copy Path").clicked() {
+                out.cmds.push(Cmd::CopyPath(vec![path.to_path_buf()]));
+            }
+            if ui.button("Properties").clicked() {
+                out.cmds.push(Cmd::Properties(path.to_path_buf()));
+            }
+        });
+    }
+
     fn contents_ui(&mut self, ui: &mut Ui, fin: &FrameIn, out: &mut FrameOut) {
-        let frame = Frame::new().fill(WHITE).stroke(Stroke::new(1.0, BLACK)).inner_margin(Margin::same(1));
-        frame.show(ui, |ui| {
+        theme::content_frame().show(ui, |ui| {
             ui.set_min_size(ui.available_size());
             ui.spacing_mut().item_spacing = Vec2::ZERO;
             if ui.rect_contains_pointer(ui.max_rect()) && ui.input(|i| i.pointer.any_pressed()) {
                 self.tree_focused = false;
             }
             let w = ui.available_width();
+            let row_h = pal().row_h;
             // Drop the less important columns when the pane gets narrow.
             let min_name = 110.0;
             let mut attr_w = 36.0;
@@ -1158,13 +1327,11 @@ impl DirPanel {
                     if cw <= 0.0 {
                         continue;
                     }
-                    let (rect, resp) = ui.allocate_exact_size(vec2(cw, 20.0), Sense::click());
+                    let (rect, resp) = ui.allocate_exact_size(vec2(cw, row_h + 2.0), Sense::click());
                     let p = ui.painter();
-                    p.rect_filled(rect, 0.0, GRAY);
-                    theme::bevel(p, rect, !resp.is_pointer_button_down_on());
-                    p.line_segment([rect.right_top(), rect.right_bottom()], Stroke::new(1.0, DARK));
+                    theme::header_cell(p, rect, &resp);
                     let label = if key == SortKey::Type { "Attr" } else { label };
-                    p.text(rect.left_center() + vec2(6.0, 0.0), Align2::LEFT_CENTER, label, FontId::proportional(13.0), BLACK);
+                    p.text(rect.left_center() + vec2(6.0, 0.0), Align2::LEFT_CENTER, label, theme::font(), pal().text);
                     if self.sort == key && key != SortKey::Type {
                         let c = pos2(rect.right() - 10.0, rect.center().y);
                         let pts = if self.sort_desc {
@@ -1172,7 +1339,7 @@ impl DirPanel {
                         } else {
                             vec![c + vec2(-4.0, 2.0), c + vec2(4.0, 2.0), c + vec2(0.0, -3.0)]
                         };
-                        p.add(egui::Shape::convex_polygon(pts, DARK, Stroke::NONE));
+                        p.add(egui::Shape::convex_polygon(pts, pal().text_dim, Stroke::NONE));
                     }
                     if resp.clicked() && key != SortKey::Type {
                         self.set_sort(key);
@@ -1190,11 +1357,11 @@ impl DirPanel {
                 && let Some(f) = self.focus
             {
                 let (off, h) = self.list_scroll;
-                let top = f as f32 * ROW_H;
+                let top = f as f32 * row_h;
                 if top < off {
                     area = area.vertical_scroll_offset(top);
-                } else if h > 0.0 && top + ROW_H > off + h {
-                    area = area.vertical_scroll_offset(top + ROW_H - h);
+                } else if h > 0.0 && top + row_h > off + h {
+                    area = area.vertical_scroll_offset(top + row_h - h);
                 }
             }
 
@@ -1206,11 +1373,11 @@ impl DirPanel {
             let sel_paths: Vec<PathBuf> = self.selected_paths();
             let current = self.current.clone();
             let n = entries.len();
-            let output = area.show_rows(ui, ROW_H, n, |ui, range| {
+            let output = area.show_rows(ui, row_h, n, |ui, range| {
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
                 for i in range {
                     let e = &entries[i];
-                    let (rect, resp) = ui.allocate_exact_size(vec2(w, ROW_H), Sense::click_and_drag());
+                    let (rect, resp) = ui.allocate_exact_size(vec2(w, row_h), Sense::click_and_drag());
                     let is_sel = selected.contains(&e.name);
                     let state = fin.cmp.and_then(|m| m.get(&e.name.to_lowercase())).copied();
 
@@ -1229,22 +1396,20 @@ impl DirPanel {
 
                     if ui.is_rect_visible(rect) {
                         let p = ui.painter();
-                        if is_sel {
-                            p.rect_filled(rect, 0.0, if list_active { NAVY } else { Color32::from_rgb(0xC8, 0xC8, 0xC8) });
-                        }
+                        theme::row_background(p, rect, is_sel, list_active, resp.hovered());
                         let text_color = if is_sel && list_active {
-                            WHITE
+                            pal().sel_text
                         } else {
-                            state.map(|s| s.color()).unwrap_or(BLACK)
+                            state.map(|s| s.color()).unwrap_or(pal().text)
                         };
                         if let Some(s) = state
                             && s != CmpState::Same
                         {
-                            p.rect_filled(Rect::from_min_size(rect.min, vec2(3.0, ROW_H)), 0.0, s.color());
+                            p.rect_filled(Rect::from_min_size(rect.min, vec2(3.0, row_h)), 0.0, s.color());
                         }
-                        theme::entry_icon(p, Rect::from_min_size(rect.min + vec2(5.0, 1.0), vec2(16.0, 16.0)), e);
-                        let font = FontId::proportional(13.0);
                         let y = rect.center().y;
+                        theme::entry_icon(p, Rect::from_min_size(pos2(rect.min.x + 5.0, y - 8.0), vec2(16.0, 16.0)), e);
+                        let font = theme::font();
                         let name_rect = Rect::from_min_max(rect.min, pos2(rect.min.x + name_w - 4.0, rect.max.y));
                         p.with_clip_rect(name_rect.intersect(ui.clip_rect())).text(
                             pos2(rect.min.x + 26.0, y),
@@ -1266,10 +1431,10 @@ impl DirPanel {
                             p.text(pos2(x + 6.0, y), Align2::LEFT_CENTER, e.attr_string(), font, text_color);
                         }
                         if focus == Some(i) && list_active {
-                            theme::focus_rect(p, rect, if is_sel { WHITE } else { BLACK });
+                            theme::focus_rect(p, rect, is_sel);
                         }
                         if drop_hover {
-                            p.rect_stroke(rect, 0.0, Stroke::new(2.0, BLACK), StrokeKind::Inside);
+                            theme::drop_outline(p, rect);
                         }
                     }
 
@@ -1290,7 +1455,7 @@ impl DirPanel {
                         let targets = if is_sel { sel_paths.clone() } else { vec![e.path.clone()] };
                         let e2 = e.clone();
                         resp.context_menu(|ui| {
-                            item_menu(ui, &e2, targets, fin.clipboard, out);
+                            item_menu(ui, &e2, targets, fin.clipboard, fin.pins, out);
                         });
                     }
                 }
@@ -1303,7 +1468,7 @@ impl DirPanel {
             {
                 if out.hover_dest.is_none() {
                     out.hover_dest = Some(current.clone());
-                    ui.painter().rect_stroke(body, 0.0, Stroke::new(2.0, NAVY), StrokeKind::Inside);
+                    ui.painter().rect_stroke(body, 0.0, Stroke::new(2.0, pal().accent), StrokeKind::Inside);
                 }
                 if let Some(pl) = bg.dnd_release_payload::<DragPayload>() {
                     out.cmds.push(Cmd::Drop { sources: pl.sources.clone(), dest: current.clone() });
@@ -1325,6 +1490,7 @@ impl DirPanel {
                 if ui.button("Open in Other Pane").clicked() {
                     out.cmds.push(Cmd::OpenInOther(cur2.clone()));
                 }
+                pin_item(ui, &cur2, fin.pins, out);
                 if ui.button("Copy Path").clicked() {
                     out.cmds.push(Cmd::CopyPath(vec![cur2.clone()]));
                 }
@@ -1334,11 +1500,11 @@ impl DirPanel {
             });
 
             if let Some(err) = &self.error {
-                let r = Rect::from_min_size(body.min + vec2(8.0, ROW_H + 8.0), vec2(body.width() - 16.0, 20.0));
-                ui.painter().text(r.left_center(), Align2::LEFT_CENTER, err, FontId::proportional(13.0), theme::MAROON);
+                let r = Rect::from_min_size(body.min + vec2(8.0, row_h + 8.0), vec2(body.width() - 16.0, 20.0));
+                ui.painter().text(r.left_center(), Align2::LEFT_CENTER, err, theme::font(), pal().error);
             } else if n <= 1 {
-                let r = body.min + vec2(8.0, if n == 1 { ROW_H + 8.0 } else { 8.0 });
-                ui.painter().text(r, Align2::LEFT_TOP, "No files found.", FontId::proportional(13.0), DARK);
+                let r = body.min + vec2(8.0, if n == 1 { row_h + 8.0 } else { 8.0 });
+                ui.painter().text(r, Align2::LEFT_TOP, "No files found.", theme::font(), pal().text_dim);
             }
 
             for ev in events {
@@ -1373,7 +1539,7 @@ impl DirPanel {
     }
 }
 
-fn item_menu(ui: &mut Ui, e: &Entry, targets: Vec<PathBuf>, clipboard: bool, out: &mut FrameOut) {
+fn item_menu(ui: &mut Ui, e: &Entry, targets: Vec<PathBuf>, clipboard: bool, pins: &Pins, out: &mut FrameOut) {
     if ui.button("Open").clicked() {
         out.cmds.push(Cmd::Open(e.path.clone()));
     }
@@ -1381,6 +1547,7 @@ fn item_menu(ui: &mut Ui, e: &Entry, targets: Vec<PathBuf>, clipboard: bool, out
         if ui.button("Open in Other Pane").clicked() {
             out.cmds.push(Cmd::OpenInOther(e.path.clone()));
         }
+        pin_item(ui, &e.path, pins, out);
         if ui.add_enabled(clipboard, egui::Button::new("Paste Into")).clicked() {
             out.cmds.push(Cmd::Paste(e.path.clone()));
         }

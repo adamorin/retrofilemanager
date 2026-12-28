@@ -18,8 +18,8 @@ The program is `target\release\winfile.exe`, a single exe with no extra files.
 - **Menu bar**: File, Tree, View, Options, Window and Help, as in WinFile.
 - **Toolbar**: buttons for single/split view, swap, compare, copy/move to the other
   pane, delete, new folder and refresh.
-- **Panes**: each pane has its own caption (navy when active), drive bar, path bar,
-  folder tree and contents list. Drag the gap between the tree and the list to resize
+- **Panes**: each pane has its own caption (highlighted when active), drive bar, path bar,
+  pinned folders, folder tree and contents list. Drag the gap between the tree and the list to resize
   them. Drag the gap between the two panes to resize those too.
 - **Status bar**: what is selected, totals, free disk space (when the tree has focus),
   and the colour legend while comparing.
@@ -34,12 +34,34 @@ The program is `target\release\winfile.exe`, a single exe with no extra files.
 | Swap panes | **Swap** |
 | Show this folder in the other pane | *Window > Same Folder in Other Pane*, or right-click a folder > *Open in Other Pane* |
 
+## Pinned folders
+
+The **Pinned** section above the tree holds shortcuts to folders. Both panes share it, and it stays
+in place while the tree scrolls.
+
+| Action | How |
+|---|---|
+| Pin a folder | Drag it onto the **Pinned** heading, right-click it > *Pin to Top of Tree*, or press Ctrl+D for the current folder |
+| Go to a pinned folder | Click it |
+| Unpin | Click its tack, or right-click > *Unpin* |
+| Change the order | Right-click > *Move Up* or *Move Down* |
+| Fold or unfold the section | Click the **Pinned** heading |
+
+Dropping files on a pinned folder copies or moves them into it. Pins follow folders that you
+rename in this program. If a pinned folder is missing, for example because its drive is not
+connected, the pin stays and clicking it explains why.
+
+## Skins
+
+Choose *Options > Classic Skin* for the Windows 3.11 look or *Options > Modern Skin* for a flat,
+light look with larger rows. The change is immediate and is remembered.
+
 ## Drag and drop
 
 Drag files or folders from a list onto:
 - the other pane's list (drops into the folder it is showing),
 - a folder or `..` in either list,
-- a folder in either tree,
+- a folder in either tree, or a pinned folder,
 - a drive letter in the drive bar.
 
 As in WinFile and Explorer, a drag **moves** within the same drive and **copies**
@@ -59,7 +81,7 @@ gets a colour and a bar at its left edge:
 
 - **blue**: only in this pane
 - **green**: newer in this pane
-- **maroon**: older in this pane
+- **red** (maroon in the Classic skin): older in this pane
 - **purple**: same date but different size, or a file in one pane and a folder in the other
 - **black**: identical (same size, timestamps within 2 seconds)
 
@@ -84,6 +106,7 @@ or copy with **Copy →**.
 | Ctrl+Shift+N | Create directory |
 | Ctrl+A | Select all |
 | Ctrl+C / Ctrl+X / Ctrl+V | Copy / cut / paste between panes and folders |
+| Ctrl+D | Pin or unpin the current folder |
 | Ctrl+L | Go to a folder |
 
 In the tree: Left/Right collapse and expand, and Enter toggles a branch.
@@ -94,11 +117,17 @@ In the tree: Left/Right collapse and expand, and Enter toggles a branch.
 - Right-click items, folders in the tree, or the empty list area for a context menu
   (including the Windows *Properties* sheet).
 - *View > Show Hidden/System Files* shows hidden and system files.
-- The folders, split mode and options are saved in `%APPDATA%\winfile-rs\settings.ini`.
+- The folders, split mode, options, skin and pins are saved in `%APPDATA%\winfile-rs\settings.ini`.
 
 ## Limitations
 
 - You can drop files from Explorer onto the app, but dragging files *out* of the app
   into other programs is not supported yet. That would need an OLE drag source.
 - The clipboard (Ctrl+C/X/V) is internal to the app and is not shared with Explorer.
-- Icons are drawn in the 3.1 style; per-file-type shell icons are not used.
+- Icons are drawn by the program; per-file-type shell icons are not used.
+- A folder on a slow or disconnected network drive can freeze the window while it is read.
+
+## Design documentation
+
+See [docs/](docs/README.md) for the architecture, design decisions and known risks.
+Run the unit tests with `cargo test`.

@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
-    self, Align2, CentralPanel, Color32, CornerRadius, FontId, Frame, Id, Key, Margin, Modifiers,
+    self, Align2, CentralPanel, Color32, CornerRadius, Frame, Id, Key, Margin, Modifiers,
     Rect, Sense, Stroke, StrokeKind, Ui, vec2,
 };
 
@@ -13,8 +13,9 @@ use crate::compare::{self, CmpMap, CmpState};
 use crate::fsutil::{self, DriveInfo, same_path};
 use crate::ops::{self, Conflict, Job, OpKind};
 use crate::panel::{Cmd, DirPanel, DragPayload, FrameIn, FrameOut, SortKey, ViewMode};
+use crate::pins::Pins;
 use crate::settings::Settings;
-use crate::theme::{self, BLACK, DARK, GRAY, NAVY, WHITE};
+use crate::theme::{self, Skin, pal};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Split {
@@ -65,13 +66,17 @@ pub struct App {
     drag_hover: Option<PathBuf>,
     /// Modifier keys held during the drag (sampled while dragging, used on drop).
     drag_mods: Modifiers,
+    /// A dragged folder is over a "Pinned" header.
+    drag_pin: bool,
     title: String,
+    skin: Skin,
+    pins: Pins,
 }
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        theme::apply(&cc.egui_ctx);
         let s = Settings::load();
+        theme::apply(&cc.egui_ctx, s.skin);
         let home = std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("C:\\"));
         let pick = |p: &Option<PathBuf>| p.clone().filter(|p| p.is_dir()).unwrap_or_else(|| home.clone());
         let mut left = DirPanel::new(0, pick(&s.left), s.show_hidden);
@@ -96,7 +101,10 @@ impl App {
             pane_rects: [None, None],
             drag_hover: None,
             drag_mods: Modifiers::NONE,
+            drag_pin: false,
             title: String::new(),
+            skin: s.skin,
+            pins: s.pins,
         }
     }
 
@@ -111,6 +119,8 @@ impl App {
             confirm_mouse: self.confirm_mouse,
             confirm_delete: self.confirm_delete,
             view: [self.panels[0].view, self.panels[1].view],
+            skin: self.skin,
+            pins: self.pins.clone(),
         }
     }
 
@@ -291,6 +301,20 @@ impl App {
                 self.active = 1 - i;
                 self.set_split(Split::Single);
             }
+            Cmd::Pin(p) => {
+                self.pins.add(p);
+                self.pins.open = true;
+                self.settings().save();
+            }
+            Cmd::Unpin(p) => {
+                self.pins.remove(&p);
+                self.settings().save();
+            }
+            Cmd::ShiftPin(p, up) => {
+                self.pins.shift(&p, up);
+                self.settings().save();
+            }
+            Cmd::TogglePins => self.pins.open = !self.pins.open,
             Cmd::Message(m) => self.message("File Manager", m),
         }
     }
@@ -342,6 +366,13 @@ impl App {
     fn cmd_new_folder(&mut self) {
         let p = self.panels[self.active].current.clone();
         self.run_cmd(Cmd::NewFolder(p), self.active);
+    }
+
+    /// Pin the current folder, or unpin it if it is pinned.
+    fn cmd_toggle_pin(&mut self) {
+        let p = self.panels[self.active].current.clone();
+        let cmd = if self.pins.contains(&p) { Cmd::Unpin(p) } else { Cmd::Pin(p) };
+        self.run_cmd(cmd, self.active);
     }
 
     fn cmd_open(&mut self) {
@@ -436,6 +467,9 @@ impl App {
         if k(Modifiers::COMMAND, Key::V) {
             let dest = self.panels[self.active].current.clone();
             self.run_cmd(Cmd::Paste(dest), self.active);
+        }
+        if k(Modifiers::COMMAND, Key::D) {
+            self.cmd_toggle_pin();
         }
         if k(Modifiers::COMMAND, Key::L) {
             self.dialog = Some(Dialog::Input {
@@ -536,6 +570,12 @@ impl App {
                 if ui.button("Collapse Branch").clicked() {
                     self.panels[a].collapse_branch();
                 }
+                ui.separator();
+                let pinned = self.pins.contains(&self.panels[a].current);
+                let label = if pinned { "Unpin Current Folder" } else { "Pin Current Folder" };
+                if ui.add(egui::Button::new(label).shortcut_text("Ctrl+D")).clicked() {
+                    self.cmd_toggle_pin();
+                }
             });
             ui.menu_button("View", |ui| {
                 let v = self.panels[a].view;
@@ -574,6 +614,10 @@ impl App {
             ui.menu_button("Options", |ui| {
                 ui.checkbox(&mut self.confirm_mouse, "Confirm Mouse Operations");
                 ui.checkbox(&mut self.confirm_delete, "Confirm Delete");
+                ui.separator();
+                // Applied at the start of the next frame.
+                ui.radio_value(&mut self.skin, Skin::Classic, "Classic Skin");
+                ui.radio_value(&mut self.skin, Skin::Modern, "Modern Skin");
             });
             ui.menu_button("Window", |ui| {
                 if ui.radio(self.split == Split::Single, "Single Pane").clicked() {
@@ -703,7 +747,7 @@ impl App {
                 ui.add_space(6.0);
                 for s in [CmpState::OnlyHere, CmpState::NewerHere, CmpState::OlderHere, CmpState::Differs] {
                     let (r, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
-                    ui.painter().rect(r, 0.0, s.color(), Stroke::new(1.0, BLACK), StrokeKind::Inside);
+                    ui.painter().rect(r, 0.0, s.color(), theme::edge(), StrokeKind::Inside);
                     ui.add_space(3.0);
                     ui.label(egui::RichText::new(s.label()).color(s.color()));
                     ui.add_space(8.0);
@@ -725,12 +769,14 @@ impl App {
             cmp,
             can_close: self.split != Split::Single,
             clipboard: self.clipboard.is_some(),
+            pins: &self.pins,
         };
         let mut out = FrameOut::default();
         self.panels[i].ui(ui, &fin, &mut out);
         if out.hover_dest.is_some() {
             self.drag_hover = out.hover_dest;
         }
+        self.drag_pin |= out.hover_pin;
         for c in out.cmds {
             self.run_cmd(c, i);
         }
@@ -742,6 +788,7 @@ impl App {
         let mods = ctx.input(|i| i.modifiers);
         self.drag_mods = mods;
         let (text, cursor) = match &self.drag_hover {
+            _ if self.drag_pin => ("Pin to top of tree".to_string(), egui::CursorIcon::Alias),
             Some(dest) => {
                 let kind = Self::auto_kind(&pl.sources, dest, mods);
                 let verb = if kind == OpKind::Copy { "Copy" } else { "Move" };
@@ -759,8 +806,9 @@ impl App {
             .interactable(false)
             .show(ctx, |ui| {
                 Frame::new()
-                    .fill(Color32::from_rgb(0xFF, 0xFF, 0xE1))
-                    .stroke(Stroke::new(1.0, BLACK))
+                    .fill(pal().tooltip)
+                    .stroke(theme::edge())
+                    .corner_radius(CornerRadius::same(pal().radius))
                     .inner_margin(Margin::symmetric(6, 3))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
@@ -858,7 +906,7 @@ impl App {
                 let op = op.clone();
                 dialog_window(ctx, "confirm", title.clone(), |ui| {
                     ui.horizontal(|ui| {
-                        question_icon(ui);
+                        theme::dialog_symbol(ui, "?");
                         ui.add_space(10.0);
                         ui.add(egui::Label::new(text.as_str()).wrap());
                     });
@@ -882,7 +930,7 @@ impl App {
                 let dest = op.dest.clone().unwrap_or_default();
                 dialog_window(ctx, "conflict", "Confirm File Replace".into(), |ui| {
                     ui.horizontal(|ui| {
-                        question_icon(ui);
+                        theme::dialog_symbol(ui, "?");
                         ui.add_space(10.0);
                         ui.vertical(|ui| {
                             ui.add(egui::Label::new(format!("{} already exist(s) in {}:", items(names.len()), dest.display())).wrap());
@@ -944,7 +992,7 @@ impl App {
             Dialog::Message { title, text } => {
                 dialog_window(ctx, "message", title.clone(), |ui| {
                     ui.horizontal(|ui| {
-                        info_icon(ui);
+                        theme::dialog_symbol(ui, "i");
                         ui.add_space(10.0);
                         ui.add(egui::Label::new(text.as_str()).wrap());
                     });
@@ -1003,8 +1051,17 @@ impl App {
                 if same_path(&target, &p) && target.as_os_str() == p.as_os_str() {
                     return;
                 }
+                // fs::rename would silently replace an existing file. A change of case only
+                // ("a.txt" to "A.txt") is the same file and is fine.
+                if !same_path(&target, &p) && target.exists() {
+                    self.message("Rename", format!("\"{text}\" already exists in this folder. Choose another name."));
+                    return;
+                }
                 match std::fs::rename(&p, &target) {
                     Ok(()) => {
+                        if self.pins.renamed(&p, &target) {
+                            self.settings().save();
+                        }
                         self.refresh_everything();
                         let a = self.active;
                         self.panels[a].select_names([text.as_str()]);
@@ -1074,24 +1131,10 @@ fn status_cell(ui: &mut Ui, text: &str, width: f32) {
         rect.left_center() + vec2(5.0, 0.0),
         Align2::LEFT_CENTER,
         text,
-        FontId::proportional(13.0),
-        BLACK,
+        theme::font(),
+        pal().text,
     );
     ui.add_space(4.0);
-}
-
-fn question_icon(ui: &mut Ui) {
-    let (r, _) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
-    let p = ui.painter();
-    p.circle(r.center(), 14.0, WHITE, Stroke::new(1.0, BLACK));
-    p.text(r.center(), Align2::CENTER_CENTER, "?", FontId::proportional(20.0), NAVY);
-}
-
-fn info_icon(ui: &mut Ui) {
-    let (r, _) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
-    let p = ui.painter();
-    p.circle(r.center(), 14.0, WHITE, Stroke::new(1.0, BLACK));
-    p.text(r.center(), Align2::CENTER_CENTER, "i", FontId::proportional(20.0), NAVY);
 }
 
 fn button_row(ui: &mut Ui, labels: &[&str; 2]) -> (bool, bool) {
@@ -1118,16 +1161,16 @@ fn button_row_n(ui: &mut Ui, labels: &[&str]) -> Vec<bool> {
     res
 }
 
-/// A Windows 3.1 style modal dialog box.
+/// A modal dialog box in the current skin.
 fn dialog_window(ctx: &egui::Context, id: &str, title: String, body: impl FnOnce(&mut Ui)) {
     egui::Modal::new(Id::unique(("dialog", id)))
         .backdrop_color(Color32::from_black_alpha(40))
         .frame(
             Frame::new()
-                .fill(GRAY)
-                .stroke(Stroke::new(1.0, BLACK))
+                .fill(pal().face)
+                .stroke(theme::edge())
                 .inner_margin(Margin::same(3))
-                .corner_radius(CornerRadius::ZERO),
+                .corner_radius(CornerRadius::same(pal().radius * 2)),
         )
         .show(ctx, |ui| {
             ui.set_width(420.0);
@@ -1144,6 +1187,11 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         CTX.with(|c| *c.borrow_mut() = Some(ctx.clone()));
+
+        if self.skin != pal().skin {
+            theme::apply(&ctx, self.skin);
+            self.settings().save();
+        }
 
         // Buttons should not keep keyboard focus: the keyboard drives the file lists.
         if !ctx.egui_wants_keyboard_input() {
@@ -1170,6 +1218,7 @@ impl eframe::App for App {
         self.handle_keys(&ctx);
         self.handle_external_drop(&ctx);
         self.drag_hover = None;
+        self.drag_pin = false;
 
         let title = format!("File Manager - [{}]", self.panels[self.active].current.display());
         if title != self.title {
@@ -1177,21 +1226,22 @@ impl eframe::App for App {
             self.title = title;
         }
 
+        let menu_edge = if self.skin == Skin::Classic { theme::edge() } else { Stroke::NONE };
         egui::Panel::top("menubar")
-            .frame(Frame::new().fill(WHITE).inner_margin(Margin::symmetric(2, 1)).stroke(Stroke::new(1.0, BLACK)))
+            .frame(Frame::new().fill(pal().menu_bar).inner_margin(Margin::symmetric(2, 1)).stroke(menu_edge))
             .show_separator_line(false)
             .show(ui, |ui| self.menu_bar(ui));
         egui::Panel::top("toolbar")
-            .frame(Frame::new().fill(GRAY).inner_margin(Margin::symmetric(4, 3)))
+            .frame(Frame::new().fill(pal().face).inner_margin(Margin::symmetric(4, 3)))
             .show_separator_line(false)
             .show(ui, |ui| self.toolbar(ui));
         egui::Panel::bottom("status")
-            .frame(Frame::new().fill(GRAY).inner_margin(Margin::symmetric(3, 2)))
+            .frame(Frame::new().fill(pal().face).inner_margin(Margin::symmetric(3, 2)))
             .show_separator_line(false)
             .show(ui, |ui| self.status_bar(ui));
 
         CentralPanel::default()
-            .frame(Frame::new().fill(DARK).inner_margin(Margin::same(4)))
+            .frame(Frame::new().fill(pal().workspace).inner_margin(Margin::same(4)))
             .show(ui, |ui| {
                 self.pane_rects = [None, None];
                 match self.split {

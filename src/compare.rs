@@ -20,12 +20,13 @@ pub enum CmpState {
 
 impl CmpState {
     pub fn color(self) -> Color32 {
+        let c = theme::pal();
         match self {
-            CmpState::Same => theme::BLACK,
-            CmpState::OnlyHere => theme::BLUE,
-            CmpState::NewerHere => theme::GREEN,
-            CmpState::OlderHere => theme::MAROON,
-            CmpState::Differs => theme::PURPLE,
+            CmpState::Same => c.text,
+            CmpState::OnlyHere => c.cmp_only,
+            CmpState::NewerHere => c.cmp_newer,
+            CmpState::OlderHere => c.cmp_older,
+            CmpState::Differs => c.cmp_differs,
         }
     }
 

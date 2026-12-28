@@ -6,6 +6,7 @@ mod compare;
 mod fsutil;
 mod ops;
 mod panel;
+mod pins;
 mod settings;
 mod theme;
 
