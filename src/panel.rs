@@ -5,13 +5,14 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui::{
-    self, Align, Align2, CentralPanel, Frame, Id, Key, Margin, Modifiers, Rect,
+    self, Align, Align2, CentralPanel, Id, Key, Modifiers, Rect,
     ScrollArea, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
 };
 
 use crate::compare::{CmpMap, CmpState};
 use crate::fsutil::{self, DriveInfo, Entry, path_key, same_path};
 use crate::pins::Pins;
+use crate::splitter::Splitter;
 use crate::theme::{self, pal};
 
 /// What is carried while dragging files with the mouse.
@@ -429,6 +430,11 @@ pub struct DirPanel {
     pub show_hidden: bool,
     /// Bumped whenever `entries` changes (used to cache comparisons).
     pub generation: u64,
+    /// The tree's share of the width.
+    pub tree_share: f32,
+    /// Where the tree was drawn, for the layout tests.
+    #[cfg(test)]
+    pub tree_rect: Rect,
     /// Keyboard focus is in the tree (true) or in the contents list (false).
     pub tree_focused: bool,
     pub disk: Option<(u64, u64)>,
@@ -485,6 +491,9 @@ impl DirPanel {
             view: ViewMode::TreeAndDir,
             show_hidden,
             generation: 0,
+            tree_share: 0.36,
+            #[cfg(test)]
+            tree_rect: Rect::ZERO,
             tree_focused: false,
             disk: None,
             dir_mtime: None,
@@ -992,17 +1001,20 @@ impl DirPanel {
             self.path_bar(ui, out);
             ui.add_space(3.0);
 
-            let w = ui.available_width();
             match self.view {
                 ViewMode::TreeAndDir => {
-                    egui::Panel::left(Id::unique(("tree-split", self.index)))
-                        .resizable(true)
-                        .default_size((w * 0.36).max(120.0))
-                        .size_range(60.0..=(w - 80.0).max(61.0))
-                        .show_separator_line(false)
-                        .frame(Frame::NONE.inner_margin(Margin { left: 0, right: 3, top: 0, bottom: 0 }))
-                        .show(ui, |ui| self.tree_ui(ui, fin, out));
-                    CentralPanel::no_frame().show(ui, |ui| self.contents_ui(ui, fin, out));
+                    let splitter = Splitter {
+                        id: Id::unique(("tree-split", self.index)),
+                        side_by_side: true,
+                        gap: 3.0,
+                        min: [60.0, 80.0],
+                    };
+                    let mut share = self.tree_share;
+                    splitter.show(ui, &mut share, |ui, i| match i {
+                        0 => self.tree_ui(ui, fin, out),
+                        _ => self.contents_ui(ui, fin, out),
+                    });
+                    self.tree_share = share;
                 }
                 ViewMode::TreeOnly => {
                     CentralPanel::no_frame().show(ui, |ui| self.tree_ui(ui, fin, out));
@@ -1099,6 +1111,10 @@ impl DirPanel {
     }
 
     fn tree_ui(&mut self, ui: &mut Ui, fin: &FrameIn, out: &mut FrameOut) {
+        #[cfg(test)]
+        {
+            self.tree_rect = ui.max_rect();
+        }
         theme::content_frame().show(ui, |ui| {
             ui.set_min_size(ui.available_size());
             if ui.rect_contains_pointer(ui.max_rect()) && ui.input(|i| i.pointer.any_pressed()) {

@@ -15,6 +15,7 @@ use crate::ops::{self, Conflict, Job, OpKind};
 use crate::panel::{Cmd, DirPanel, DragPayload, FrameIn, FrameOut, SortKey, ViewMode};
 use crate::pins::Pins;
 use crate::settings::Settings;
+use crate::splitter::Splitter;
 use crate::theme::{self, Skin, pal};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -61,7 +62,8 @@ pub struct App {
     job: Option<Job>,
     clipboard: Option<(Vec<PathBuf>, bool)>,
     cmp_cache: Option<((u64, u64), CmpMap, CmpMap)>,
-    split_gen: u32,
+    /// The first pane's share of the space when split.
+    split_share: f32,
     pane_rects: [Option<Rect>; 2],
     drag_hover: Option<PathBuf>,
     /// Modifier keys held during the drag (sampled while dragging, used on drop).
@@ -75,8 +77,11 @@ pub struct App {
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        let s = Settings::load();
-        theme::apply(&cc.egui_ctx, s.skin);
+        Self::with_settings(&cc.egui_ctx, Settings::load())
+    }
+
+    fn with_settings(ctx: &egui::Context, s: Settings) -> Self {
+        theme::apply(ctx, s.skin);
         let home = std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("C:\\"));
         let pick = |p: &Option<PathBuf>| p.clone().filter(|p| p.is_dir()).unwrap_or_else(|| home.clone());
         let mut left = DirPanel::new(0, pick(&s.left), s.show_hidden);
@@ -97,7 +102,7 @@ impl App {
             job: None,
             clipboard: None,
             cmp_cache: None,
-            split_gen: 0,
+            split_share: 0.5,
             pane_rects: [None, None],
             drag_hover: None,
             drag_mods: Modifiers::NONE,
@@ -135,7 +140,7 @@ impl App {
     fn set_split(&mut self, s: Split) {
         if self.split != s {
             self.split = s;
-            self.split_gen += 1;
+            self.split_share = 0.5;
         }
     }
 
@@ -631,7 +636,7 @@ impl App {
                 }
                 ui.separator();
                 if ui.add_enabled(self.is_split(), egui::Button::new("Equalize Panes")).clicked() {
-                    self.split_gen += 1;
+                    self.split_share = 0.5;
                 }
                 if ui.add_enabled(self.is_split(), egui::Button::new("Swap Panes")).clicked() {
                     self.swap_panes();
@@ -1185,6 +1190,16 @@ fn dialog_window(ctx: &egui::Context, id: &str, title: String, body: impl FnOnce
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        self.draw(ui);
+    }
+
+    fn on_exit(&mut self) {
+        self.settings().save();
+    }
+}
+
+impl App {
+    fn draw(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         CTX.with(|c| *c.borrow_mut() = Some(ctx.clone()));
 
@@ -1249,27 +1264,17 @@ impl eframe::App for App {
                         let a = self.active;
                         self.show_panel(ui, a);
                     }
-                    Split::Vertical => {
-                        let w = ui.available_width();
-                        egui::Panel::left(Id::unique(("split-v", self.split_gen)))
-                            .resizable(true)
-                            .default_size((w - 4.0) / 2.0)
-                            .size_range(220.0..=(w - 220.0).max(221.0))
-                            .show_separator_line(false)
-                            .frame(Frame::NONE.inner_margin(Margin { left: 0, right: 4, top: 0, bottom: 0 }))
-                            .show(ui, |ui| self.show_panel(ui, 0));
-                        CentralPanel::no_frame().show(ui, |ui| self.show_panel(ui, 1));
-                    }
-                    Split::Horizontal => {
-                        let h = ui.available_height();
-                        egui::Panel::top(Id::unique(("split-h", self.split_gen)))
-                            .resizable(true)
-                            .default_size((h - 4.0) / 2.0)
-                            .size_range(160.0..=(h - 160.0).max(161.0))
-                            .show_separator_line(false)
-                            .frame(Frame::NONE.inner_margin(Margin { left: 0, right: 0, top: 0, bottom: 4 }))
-                            .show(ui, |ui| self.show_panel(ui, 0));
-                        CentralPanel::no_frame().show(ui, |ui| self.show_panel(ui, 1));
+                    Split::Vertical | Split::Horizontal => {
+                        let side_by_side = self.split == Split::Vertical;
+                        let splitter = Splitter {
+                            id: Id::unique("pane-split"),
+                            side_by_side,
+                            gap: 4.0,
+                            min: if side_by_side { [220.0; 2] } else { [160.0; 2] },
+                        };
+                        let mut share = self.split_share;
+                        splitter.show(ui, &mut share, |ui, i| self.show_panel(ui, i));
+                        self.split_share = share;
                     }
                 }
             });
@@ -1278,8 +1283,133 @@ impl eframe::App for App {
         self.job_ui(&ctx);
         self.dialog_ui(&ctx);
     }
+}
 
-    fn on_exit(&mut self) {
-        self.settings().save();
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Runs the whole UI without a window.
+    struct Sim {
+        ctx: egui::Context,
+        app: App,
+        size: egui::Vec2,
+        time: f64,
+    }
+
+    impl Sim {
+        fn new(skin: Skin, split: Split, size: egui::Vec2, scale: f32) -> Self {
+            let ctx = egui::Context::default();
+            ctx.set_pixels_per_point(scale);
+            let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+            let s = Settings { left: Some(dir.join("src")), right: Some(dir), split, skin, ..Default::default() };
+            let app = App::with_settings(&ctx, s);
+            let mut sim = Self { ctx, app, size, time: 0.0 };
+            sim.frame(vec![]); // the display scale takes effect after the first frame
+            sim
+        }
+
+        /// Draw one frame. Returns the width and height of the first pane and the width of each tree.
+        fn frame(&mut self, events: Vec<egui::Event>) -> [f32; 4] {
+            self.time += 0.1;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, self.size)),
+                time: Some(self.time),
+                events,
+                ..Default::default()
+            };
+            let app = &mut self.app;
+            self.ctx.run_ui(input, |ui| app.draw(ui)).textures_delta.clear();
+            let r = self.app.pane_rects[0].unwrap();
+            [r.width(), r.height(), self.app.panels[0].tree_rect.width(), self.app.panels[1].tree_rect.width()]
+        }
+    }
+
+    fn button(at: egui::Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE }
+    }
+
+    /// Sizes that changed while the pointer wandered over the window with no button pressed.
+    fn idle_changes(skin: Skin, split: Split) -> Vec<String> {
+        let mut moved = Vec::new();
+        for (size, scale) in [
+            (vec2(1200.0, 760.0), 1.0),
+            (vec2(1013.3, 655.7), 1.25),
+            (vec2(640.0, 400.0), 1.0),
+            (vec2(640.0, 400.0), 1.5),
+        ] {
+            let mut sim = Sim::new(skin, split, size, scale);
+            for share in [0.5, 0.0, 1.0] {
+                sim.app.split_share = share;
+                sim.app.panels[0].tree_share = share;
+                sim.app.panels[1].tree_share = share;
+                let first = sim.frame(vec![]);
+                for i in 0..25 {
+                    let at = egui::pos2((i * 37 % 100) as f32 * size.x / 100.0, (i * 61 % 100) as f32 * size.y / 100.0);
+                    let now = sim.frame(vec![egui::Event::PointerMoved(at)]);
+                    if now != first {
+                        moved.push(format!("{skin:?} {split:?} {size:?} x{scale} at {share}: {first:?} -> {now:?}"));
+                        break;
+                    }
+                }
+            }
+        }
+        moved
+    }
+
+    #[test]
+    fn panes_keep_their_size_while_nothing_is_pressed() {
+        let moved: Vec<String> = std::thread::scope(|s| {
+            let runs: Vec<_> = [Skin::Classic, Skin::Modern]
+                .into_iter()
+                .flat_map(|k| [Split::Single, Split::Vertical, Split::Horizontal].map(|p| (k, p)))
+                .map(|(k, p)| s.spawn(move || idle_changes(k, p)))
+                .collect();
+            runs.into_iter().flat_map(|r| r.join().unwrap()).collect()
+        });
+        assert!(moved.is_empty(), "{} cases:\n{}", moved.len(), moved.join("\n"));
+    }
+
+    #[test]
+    fn only_dragging_moves_the_divider() {
+        let mut sim = Sim::new(Skin::Classic, Split::Vertical, vec2(1200.0, 760.0), 1.0);
+        let start = sim.frame(vec![])[0];
+        let divider = sim.app.pane_rects[0].unwrap().right_center() + vec2(3.0, 0.0);
+        sim.frame(vec![egui::Event::PointerMoved(divider)]);
+        sim.frame(vec![button(divider, true)]);
+        sim.frame(vec![button(divider, false)]);
+        assert_eq!(sim.frame(vec![])[0], start, "a click without movement");
+
+        let to = divider - vec2(200.0, 0.0);
+        let there = egui::Event::PointerMoved(to);
+        // Slowly, and so fast that the last movement and the release fall into one frame.
+        for (name, events) in [
+            ("slow", vec![vec![button(divider, true)], vec![there.clone()], vec![button(to, false)]]),
+            ("fast", vec![vec![button(divider, true)], vec![there.clone(), button(to, false)]]),
+        ] {
+            sim.app.split_share = 0.5;
+            sim.frame(vec![egui::Event::PointerMoved(divider)]);
+            for e in events {
+                sim.frame(e);
+            }
+            assert_eq!(sim.frame(vec![])[0], start - 200.0, "{name}");
+            sim.frame(vec![egui::Event::PointerMoved(divider)]);
+            assert_eq!(sim.frame(vec![])[0], start - 200.0, "after letting go");
+        }
+    }
+
+    #[test]
+    fn sizes_come_back_after_the_window_was_small() {
+        let size = vec2(1200.0, 760.0);
+        let mut sim = Sim::new(Skin::Modern, Split::Horizontal, size, 1.0);
+        let before = sim.frame(vec![]);
+        for small in [vec2(300.0, 200.0), vec2(0.0, 0.0)] {
+            sim.size = small;
+            sim.frame(vec![]);
+            sim.frame(vec![]);
+        }
+        sim.size = size;
+        sim.frame(vec![]);
+        assert_eq!(sim.frame(vec![]), before);
     }
 }

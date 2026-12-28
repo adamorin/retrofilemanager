@@ -8,6 +8,7 @@ mod ops;
 mod panel;
 mod pins;
 mod settings;
+mod splitter;
 mod theme;
 
 fn main() -> eframe::Result {

@@ -120,6 +120,7 @@ flowchart TD
     compare["compare<br/>differences between two listings"]
     pins["pins<br/>list of pinned folders"]
     settings["settings<br/>load and save"]
+    splitter["splitter<br/>movable dividers"]
     theme["theme<br/>skins, widgets, icons"]
     fsutil["fsutil<br/>drives, listings, paths, formatting"]
 
@@ -129,10 +130,13 @@ flowchart TD
     app --> compare
     app --> pins
     app --> settings
+    app --> splitter
     app --> theme
     panel --> pins
     panel --> compare
     panel --> theme
+    panel --> splitter
+    splitter --> theme
     panel --> fsutil
     settings --> pins
     settings --> theme
@@ -154,6 +158,7 @@ flowchart TD
 | `compare` | Classifying entries of two listings | Read the disk |
 | `pins` | Order, uniqueness, labels and renames of pins | Draw, or read the disk |
 | `settings` | Converting settings to and from text, saving safely | Decide when to save |
+| `splitter` | Dividing an area in two, dragging the divider | Let contents influence the position |
 | `theme` | All colours, fonts, metrics, custom widgets and icons | Hold application state |
 | `fsutil` | Windows API calls, listings, path comparison, formatting | Depend on another module |
 
@@ -291,6 +296,11 @@ only Modern highlights whole rows.
 **To add a skin:** add a value to `Skin`, a `Palette`, a case in `theme::apply`, a name in
 `settings`, and a choice in the *Options* menu.
 
+The dividers between the panes, and between tree and list, are drawn by `splitter` and not by
+`egui`'s resizable panels. Those take on the size of their contents after each frame, so a pane
+whose contents do not quite fit grows by itself. Here the position is a share of the window and
+changes only when the user drags it. Contents that do not fit are cut off.
+
 ### 8.2 Path comparison
 
 Windows paths ignore case, so paths are always compared with `fsutil::same_path` and
@@ -339,7 +349,7 @@ The UI thread owns all application state. A worker shares only an `Arc<Mutex<Pro
 
 ### 8.7 Testing
 
-Run the unit tests with `cargo test`. They need no window.
+Run the unit tests with `cargo test`. They open no window.
 
 | Area | Checked by |
 |---|---|
@@ -347,6 +357,7 @@ Run the unit tests with `cargo test`. They need no window.
 | Settings: round trip, old files, damaged files (F9) | Unit tests in `settings` |
 | Pinning by drag, menu and keyboard; dropping on pins; both skins; rename protection (F3, F5, F7, F8) | By hand in the running application |
 | `ops`: replacing, merging, skipping, failed copies and moves, junctions, name clashes (F3, F5, F6) | Unit tests in `ops`, on real files in a temporary folder. Some lock a file to make an operation fail. |
+| Layout: dividers move only when dragged, sizes return after the window was small (F1, F2) | Unit tests in `app`, which run the whole UI without a window |
 | `compare` and `fsutil` (F4) | By hand only. Automated tests are missing; see section 11. |
 | Moves between two real drives | Not tested. The unit tests cover the same code by blocking the rename. |
 
